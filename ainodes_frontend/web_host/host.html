@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>aiNodes JS widgets</title>
+<link rel="stylesheet" href="/ainodes/host.css">
+</head>
+<body>
+  <div id="status" class="dim">starting…</div>
+  <div id="widgets"></div>
+  <div id="notes"></div>
+  <script>
+    // A classic script runs even when host.js fails to link (a missing stub
+    // module, a syntax error), which otherwise leaves a blank panel and no
+    // window.ainodes for aiNodes to query.
+    window.addEventListener("error", function (event) {
+      var status = document.getElementById("status");
+      if (status && !window.ainodes) {
+        status.className = "bad";
+        status.textContent = "widget host failed to start: " +
+          (event.message || (event.target && event.target.src) || "unknown error");
+      }
+      window.ainodesStartupError = event.message || "load error";
+    }, true);
+  </script>
+  <script type="module" src="/ainodes/host.js"></script>
+</body>
+</html>

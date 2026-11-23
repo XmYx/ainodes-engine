@@ -25,6 +25,12 @@ os.chdir(APP_ROOT)
 # qtpy needs to know which binding to use before anything imports it.
 os.environ.setdefault("QT_API", "pyqt6")
 
+# CPU mode has to hide the GPUs before torch is first imported (see
+# early_env for why ComfyUI's own --cpu is not enough).
+from ainodes_frontend import early_env  # noqa: E402
+
+early_env.apply()
+
 logging.basicConfig(level=os.environ.get("AINODES_LOG_LEVEL", "ERROR"))
 
 from ainodes_frontend import singleton as gs  # noqa: E402
@@ -62,6 +68,30 @@ def bootstrap_comfy(args):
 
     gs.comfy_available = True
     gs.comfy_path = path
+
+    from ainodes_frontend.comfy_fns import comfy_cache, comfy_memory
+
+    comfy_cache.configure(max_entries=args.cache_lru)
+    if comfy_memory.init():
+        wanted = args.vram or getattr(gs, "vram_state", None)
+        if wanted:
+            comfy_memory.set_vram_state(wanted)
+        print(f"[comfy] {comfy_memory.describe_memory()}")
+
+    from ainodes_frontend.comfy_fns.adapter_nodes.adapter_utils import after_graph_run
+    from ainodes_frontend.node_engine import node_runner
+
+    node_runner.GLOBAL_FINISHED_HOOKS.append(after_graph_run)
+
+    if not args.no_comfy_web and not args.headless:
+        from ainodes_frontend.comfy_fns import comfy_web_host
+
+        url = comfy_web_host.start()
+        if url:
+            print(f"[comfy] serving node JavaScript on {url} (loopback only)")
+        else:
+            print(f"[comfy] JS widget host unavailable: {comfy_web_host.last_error()}")
+
     version = comfy_bootstrap.comfy_version(path) or "unknown"
     return f"{version} at {path}"
 
@@ -120,6 +150,14 @@ def main():
 
     if args.headless:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+    if not args.no_comfy and not args.no_comfy_web and not args.headless:
+        # Qt aborts if QtWebEngineWidgets is first imported after the
+        # QApplication exists, so it has to happen here.
+        from ainodes_frontend.comfy_fns import node_web_view
+
+        if not node_web_view.preload():
+            print(f"[js widgets] disabled: {node_web_view.WEBENGINE_ERROR}")
 
     from qtpy import QtCore, QtGui
     from qtpy.QtWidgets import QApplication

@@ -20,6 +20,10 @@ os.chdir(ROOT)
 os.environ.setdefault("QT_API", "pyqt6")
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from ainodes_frontend import early_env  # noqa: E402
+
+early_env.apply([])
+
 FAILURES = []
 
 
@@ -75,6 +79,7 @@ def main():
 
         try:
             path = comfy_bootstrap.ensure_comfy(path=options.comfy_path,
+                                                device_backend=device.backend(),
                                                 load_custom_nodes=False)
             comfy_ready = check(bool(path), f"bootstrapped ComfyUI at {path}")
             import nodes as comfy_nodes
@@ -121,6 +126,30 @@ def main():
         print("graph execution")
         check(run_graph(app, editor), "EmptyLatentImage -> LatentUpscale produced "
                                       "a 2x4x128x128 latent")
+
+        print("output cache")
+        from ainodes_frontend.comfy_fns import comfy_cache
+
+        hits_before = comfy_cache.cache.hits
+        first = editor.scene.nodes[-1].getOutput(0)
+        for node in editor.scene.nodes[-2:]:
+            node.markDirty(True)
+            node.evalImplementation_thread()
+        app.processEvents()
+        second = editor.scene.nodes[-1].getOutput(0)
+        check(comfy_cache.cache.hits >= hits_before + 2,
+              f"unchanged re-run served from cache ({comfy_cache.cache.stats()})")
+        check(second is first, "a cache hit returns the same output object, "
+                               "so loaded models stay the same objects")
+
+        source = editor.scene.nodes[-2]
+        source.content.width.setValue(640)
+        misses_before = comfy_cache.cache.misses
+        for node in editor.scene.nodes[-2:]:
+            node.markDirty(True)
+            node.evalImplementation_thread()
+        check(comfy_cache.cache.misses >= misses_before + 2,
+              "changing an upstream widget invalidates downstream entries")
 
     print()
     if FAILURES:

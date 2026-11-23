@@ -45,6 +45,18 @@ def build_parser():
                        help="also load ComfyUI's hosted API nodes")
     comfy.add_argument("--install-comfy", dest="install_comfy", action="store_true",
                        help="clone ComfyUI into src/ComfyUI if none is found")
+    comfy.add_argument("--no-comfy-web", dest="no_comfy_web", action="store_true",
+                       help="do not start ComfyUI's server on loopback; nodes "
+                            "then get no JS widget panels")
+    comfy.add_argument("--js-widgets", dest="js_widgets",
+                       choices=["embedded", "detached"], default="embedded",
+                       help="show a node's JS widgets inside the node, or in a "
+                            "separate window (default: embedded)")
+    comfy.add_argument("--cache-lru", dest="cache_lru", type=int, default=0,
+                       metavar="N",
+                       help="keep at most N cached node outputs (default 0: "
+                            "keep everything still in use, like ComfyUI's "
+                            "classic cache)")
     comfy.add_argument("--report-js-widgets", dest="report_js_widgets",
                        action="store_true",
                        help="list the widgets custom node packs declare in "

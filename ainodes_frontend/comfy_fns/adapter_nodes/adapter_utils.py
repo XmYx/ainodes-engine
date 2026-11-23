@@ -11,8 +11,9 @@ import gc
 import os
 import random
 import shutil
+import weakref
 
-from qtpy import QtCore
+from qtpy import QtCore, QtWidgets
 from qtpy.QtCore import Signal
 from qtpy.QtWidgets import (QComboBox, QDoubleSpinBox, QFileDialog, QLineEdit,
                             QPushButton, QSpinBox, QTextEdit, QCheckBox)
@@ -22,6 +23,8 @@ from ainodes_frontend.base import AiNode, get_next_opcode, register_node_now
 from ainodes_frontend.base import device
 from ainodes_frontend.node_engine.node_content_widget import QDMNodeContentWidget
 
+from ainodes_frontend.comfy_fns import comfy_cache, comfy_memory, comfy_web_host
+
 from .comfy_invoke import NodeExecutionBlocked, invoke
 from .comfy_schema import describe_node
 
@@ -29,6 +32,10 @@ INT_MIN = -2147483647
 INT_MAX = 2147483647
 
 SEED_CONTROLS = ["fixed", "increment", "decrement", "randomize"]
+
+#: Every adapted node instance alive in any open graph. Used to decide which
+#: output-cache entries are still wanted after a run.
+LIVE_NODES = weakref.WeakSet()
 
 #: Registered descriptions, keyed by the ComfyUI node key.
 REGISTERED = {}
@@ -188,15 +195,83 @@ class ComfyWidgetMixin:
         getter = getattr(widget, "value", None)
         return getter() if callable(getter) else None
 
+    @staticmethod
+    def write_widget(widget, value, spec=None):
+        """Set a Qt widget from a JS-side value, coercing types defensively."""
+        import json as _json
+
+        try:
+            if isinstance(widget, QCheckBox):
+                widget.setChecked(bool(value))
+            elif isinstance(widget, QSpinBox):
+                widget.setValue(_as_int(value, widget.value()))
+            elif isinstance(widget, QDoubleSpinBox):
+                widget.setValue(_as_float(value, widget.value()))
+            elif isinstance(widget, QComboBox):
+                text = str(value)
+                if widget.findText(text) < 0:
+                    widget.addItem(text)
+                widget.setCurrentText(text)
+            elif isinstance(widget, (QTextEdit, QLineEdit)):
+                if not isinstance(value, str):
+                    value = _json.dumps(value)
+                current = (widget.toPlainText() if isinstance(widget, QTextEdit)
+                           else widget.text())
+                if current != value:
+                    if isinstance(widget, QTextEdit):
+                        widget.setPlainText(value)
+                    else:
+                        widget.setText(value)
+        except Exception as exc:
+            print(f"[js widgets] could not write {getattr(spec, 'name', '?')}: {exc}")
+
     @QtCore.Slot()
     def mark_node_dirty(self, value=None):
         if self.node is not None:
             self.node.markDirty(True)
 
 
+#: Output types that are per-item along dim 0, so a batch can be split and
+#: concatenated back. Anything else (a model, a VAE, a conditioning list)
+#: must run whole.
+_BATCHABLE_TYPES = {"IMAGE", "LATENT", "MASK"}
+
+
+def _batch_safe(desc):
+    if desc.output_node and not desc.outputs:
+        return False
+    return bool(desc.outputs) and all(o.type_name in _BATCHABLE_TYPES
+                                      for o in desc.outputs)
+
+
+def _web_panel_possible(node_key):
+    """``(pack, possible)``: can this node host its pack's JS in a panel?"""
+    pack = comfy_web_host.pack_for_node(node_key)
+    if pack is None or not comfy_web_host.is_running():
+        return pack, False
+    try:
+        from ainodes_frontend.comfy_fns import node_web_view
+
+        return pack, node_web_view.webengine_available()
+    except Exception:
+        return pack, False
+
+
+def invoke_by_key(node_key, kwargs):
+    """Invoke another node class by its key - used for tiled-VAE fallbacks."""
+    import nodes
+
+    node_class = nodes.NODE_CLASS_MAPPINGS[node_key]
+    expected = len(getattr(node_class, "RETURN_TYPES", ()) or ())
+    return invoke(node_class, kwargs, expected_outputs=expected)
+
+
 def create_node(desc, js_extra=None):
     """Register an aiNodes node class for ``desc`` and return it."""
-    js_extra = list(js_extra or [])
+    web_pack, web_panel = _web_panel_possible(desc.key)
+    # With a real panel the pack's own JS renders its widgets; the statically
+    # scanned plain fields are only a fallback when there is no browser view.
+    js_extra = [] if web_panel else list(js_extra or [])
     node_op_code = get_next_opcode()
     class_name = "".join(ch for ch in desc.title.title() if ch.isalnum()) or f"Comfy{node_op_code}"
     widget_specs = desc.widgets
@@ -212,6 +287,10 @@ def create_node(desc, js_extra=None):
         node_help += ("\n\nWidgets declared in this pack's JavaScript and offered "
                       "here as plain fields: "
                       + ", ".join(w["name"] for w in js_extra))
+    if web_panel:
+        node_help += (f"\n\nThis node comes from the '{web_pack}' pack, which adds "
+                      "widgets in JavaScript. Expand 'JS widgets' to run the "
+                      "pack's own code for this node.")
 
     class Widget(QDMNodeContentWidget, ComfyWidgetMixin):
         finished = Signal()
@@ -227,6 +306,91 @@ def create_node(desc, js_extra=None):
                 self._build_js_widget(extra)
             self.create_main_layout(grid=1)
             self._connect_dirty_signals()
+            self.web_panel = None
+            self.web_instance = f"{desc.key}:{id(self)}"
+            if web_panel:
+                self._build_web_panel()
+
+        def _build_web_panel(self):
+            from ainodes_frontend.comfy_fns.node_web_view import ComfyNodeWebPanel
+
+            detached = getattr(getattr(gs, "args", None), "js_widgets", "embedded") == "detached"
+            self.web_panel = ComfyNodeWebPanel(desc.key, self.web_instance,
+                                               parent=self, height=280,
+                                               detached=detached,
+                                               initial_values=self._panel_initial_values)
+            # Kept out of widget_list on purpose: the base serializer walks
+            # that list and has no idea what a browser view is.
+            if getattr(self, "main_layout", None) is None:
+                self.main_layout = QtWidgets.QVBoxLayout(self)
+                self.main_layout.setContentsMargins(5, 5, 5, 5)
+            self.main_layout.addWidget(self.web_panel)
+            self.web_panel.toggle_button.toggled.connect(self._on_panel_toggled)
+            self.web_panel.valuesChanged.connect(self._on_js_values)
+
+        def _panel_initial_values(self):
+            values = {}
+            for spec in widget_specs:
+                widget = getattr(self, spec.name, None)
+                if widget is not None:
+                    values[spec.name] = self.read_widget(widget, spec)
+            values.update(comfy_web_host.js_only_values(self.web_instance))
+            return values
+
+        def _on_js_values(self, values):
+            """JS wrote to the node: mirror declared widgets into Qt.
+
+            Runs on the GUI thread (the panel polls with a QTimer), so writing
+            to the Qt widgets here is safe. Once mirrored, the native widget
+            is the single source of truth for that input, so a later native
+            edit is never overridden by a stale JS value.
+            """
+            declared = comfy_web_host.declared_names(self.web_instance)
+            specs = {spec.name: spec for spec in widget_specs}
+            for name in declared:
+                if name not in values or name not in specs:
+                    continue
+                widget = getattr(self, name, None)
+                if widget is not None:
+                    self.write_widget(widget, values[name], specs[name])
+            self.mark_node_dirty()
+
+        def _on_panel_toggled(self, expanded):
+            """Grow or shrink the node so the panel is not clipped."""
+            if self.web_panel is None or self.web_panel.detached or self.node is None:
+                return
+            delta = self.web_panel.view_height + 8
+            delta = delta if expanded else -delta
+            geometry = self.geometry()
+            self.setGeometry(geometry.x(), geometry.y(), geometry.width(),
+                             max(40, geometry.height() + delta))
+            self.node.grNode.height = max(60, self.node.grNode.height + delta)
+            self.node.update_all_sockets()
+            self.node.grNode.update()
+
+        def js_widget_values(self):
+            """Values of the widgets that exist only on the JS side.
+
+            Declared widgets are deliberately excluded: JS edits to those are
+            mirrored into the native Qt widgets, which are read separately.
+            """
+            if self.web_panel is None:
+                return {}
+            return comfy_web_host.js_only_values(self.web_instance)
+
+        def serialize(self, exec=False):
+            data = super().serialize(exec=exec)
+            if self.web_panel is not None:
+                data["js_widget_values"] = self.js_widget_values()
+            return data
+
+        def deserialize(self, data, hashmap={}, restore_id: bool = True):
+            result = super().deserialize(data, hashmap, restore_id)
+            saved = (data or {}).get("js_widget_values")
+            if saved and self.web_panel is not None:
+                comfy_web_host.WIDGET_STATE[self.web_instance] = dict(saved)
+                self.web_panel.set_values(saved)
+            return result
 
         def _build_js_widget(self, extra):
             name = extra["name"]
@@ -277,13 +441,16 @@ def create_node(desc, js_extra=None):
         comfy_description = desc
         comfy_js_widgets = js_extra
 
-        # Loaders are expensive and deterministic, so do not re-run them on
-        # every graph execution; everything else re-runs.
-        make_dirty = "loader" not in desc.title.lower()
+        # Every node re-evaluates on a run, exactly as in ComfyUI; the output
+        # cache is what makes an unchanged loader free. (This used to be a
+        # "loader" in title.lower() test, which missed most loaders.)
+        make_dirty = True
 
         def __init__(self, scene):
             super().__init__(scene, inputs=input_sockets, outputs=output_sockets)
             self.exec_port = len(self.outputs) - 1
+            self.cache_key = None
+            LIVE_NODES.add(self)
             self.device = gs.device
             self.last_ui = None
 
@@ -353,6 +520,8 @@ def create_node(desc, js_extra=None):
                 widget = getattr(self.content, extra["name"], None)
                 if widget is not None:
                     kwargs[extra["name"]] = self.content.read_widget(widget)
+            # widgets the pack's JavaScript added, as the panel last reported
+            kwargs.update(self.content.js_widget_values())
             kwargs.update(self._hidden_values())
 
             if self.make_dirty:
@@ -363,10 +532,42 @@ def create_node(desc, js_extra=None):
                 self.content.finished.emit()
                 return True
 
+            cache = comfy_cache.cache
+            cache_key = cache.signature(self)
+            self.cache_key = cache_key
+            cached = cache.get(cache_key)
+            if cached is not comfy_cache.MISS:
+                values, ui = cached
+                for index in range(len(desc.outputs)):
+                    self.setOutput(index, values[index] if index < len(values) else None)
+                self.last_ui = ui
+                self.markDirty(False)
+                self.markInvalid(False)
+                self.content.update()
+                self.content.finished.emit()
+                return True
+
+            def call(arguments):
+                return invoke(desc.node_class, arguments,
+                              function_name=desc.function_name,
+                              expected_outputs=len(desc.outputs))
+
             try:
-                values, ui = invoke(desc.node_class, kwargs,
-                                    function_name=desc.function_name,
-                                    expected_outputs=len(desc.outputs))
+                values, ui = comfy_memory.run_with_fallback(
+                    call, kwargs,
+                    node_title=desc.title,
+                    expected_outputs=len(desc.outputs),
+                    substitute=comfy_memory.substitute_for(desc.key, invoke_by_key),
+                    # a node whose outputs are not per-item (a model, a
+                    # conditioning) must never be batch-split
+                    allow_batch_split=_batch_safe(desc),
+                    on_step=lambda message: print(f"[{desc.title}] {message}"),
+                )
+            except comfy_memory.OutOfMemory as oom:
+                print(f"[{desc.title}] {oom}")
+                self.markInvalid(True)
+                self.content.finished.emit()
+                return False
             except NodeExecutionBlocked as blocked:
                 print(f"[{desc.title}] execution blocked: {blocked.message}")
                 self.markInvalid(True)
@@ -383,6 +584,7 @@ def create_node(desc, js_extra=None):
 
             for index in range(len(desc.outputs)):
                 self.setOutput(index, values[index] if index < len(values) else None)
+            cache.set(cache_key, values, ui)
 
             self.last_ui = ui
             self._apply_seed_control()
@@ -415,6 +617,11 @@ def create_node(desc, js_extra=None):
             self.markDirty(True)
 
         def remove(self):
+            panel = getattr(self.content, "web_panel", None)
+            if panel is not None:
+                panel.teardown()
+                comfy_web_host.forget_instance(self.content.web_instance)
+            LIVE_NODES.discard(self)
             for index in range(len(self.outputs)):
                 object_name = self.getID(index)
                 value = self._output_values.pop(object_name, None)
@@ -434,6 +641,23 @@ def create_node(desc, js_extra=None):
     register_node_now(node_op_code, Node)
     REGISTERED[desc.key] = desc
     return Node
+
+
+def after_graph_run(runner=None):
+    """What ComfyUI does between prompts: drop what nothing will ask for again.
+
+    Live keys come from every adapted node in every open graph, not only the
+    one that just ran - aiNodes can have several graphs open, and clearing on a
+    per-graph basis would throw away another window's loaded checkpoint.
+    """
+    live = [node.cache_key for node in list(LIVE_NODES)
+            if getattr(node, "cache_key", None) is not None]
+    dropped = comfy_cache.cache.clean_unused(live)
+    comfy_memory.cleanup_models()
+    comfy_memory.soft_empty_cache()
+    print(f"[comfy] {comfy_cache.cache.stats()}"
+          + (f", {dropped} stale dropped" if dropped else ""))
+    return dropped
 
 
 def adapt_node(key, node_class, display_name=None, category_prefix="",

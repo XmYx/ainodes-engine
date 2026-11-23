@@ -31,6 +31,7 @@ Thank you for being here!
 - [ComfyUI interop](#-comfyui-interop)
 - [Themes](#-themes)
 - [Hardware](#-hardware)
+- [Cache and low VRAM](#-cache-and-low-vram)
 - [Headless](#-headless)
 - [What changed in this round](#-what-changed-in-this-round)
 - [Contributing](#-contributing)
@@ -101,6 +102,10 @@ or directly:
 --open GRAPH                   open a graph at startup
 --headless --run GRAPH         execute a graph with no window
 --screenshot FILE              save a screenshot once the window is up
+--vram low|medium|high         ComfyUI's VRAM state
+--cache-lru N                  bound the node output cache to N entries
+--js-widgets embedded|detached where nodes show their pack's JS widgets
+--no-comfy-web                 no loopback server, so no JS widget panels
 --report-js-widgets            list widgets custom node packs declare in JS
 ```
 
@@ -129,18 +134,87 @@ are kept.
 Verified here against **ComfyUI 0.44.2**: 1085 node classes adapted, including the
 custom node packs installed in that checkout.
 
-**What is not possible, and why.** Some packs add widgets from JavaScript
-(`app.registerExtension` + `node.addWidget(...)`) and read them back out of the
-browser's `widgets_values`. That information does not exist on the Python side,
-so there is nothing to introspect. `ainodes_frontend/comfy_fns/js_widgets.py`
-goes as far as statically reading the pack's JavaScript, finding `addWidget` /
-`ComfyWidgets` calls and the node name next to them, and offering those as plain
-value fields that are passed to the node function when its signature accepts
-them. Run `python main.py --report-js-widgets` to see exactly what that finds on
-your install - on the one used here it resolved 4 widgets across 2 node classes
-and could not attribute 47 others, because they are built dynamically at runtime.
-Widgets whose *behaviour* lives in JavaScript (pose editors, image croppers,
-custom canvases) are not reimplemented; at best you get the value field.
+### JavaScript widgets
+
+Many custom node packs add widgets from JavaScript - spline and point editors,
+video previews, upload buttons, path pickers - which ComfyUI's Python side
+knows nothing about. aiNodes runs that JavaScript for real: a node whose class
+comes from a pack with a web extension gets a **JS widgets** panel, a small
+embedded browser view that loads the pack's own extension files and renders the
+widgets it creates, right on the node.
+
+<p align="center">
+  <img src="docs/screenshots/js-widgets-dark.png" alt="KJNodes' spline editor and VideoHelperSuite's upload widgets running inside aiNodes nodes" width="100%">
+  <br>
+  <em>KJNodes' Spline Editor and VideoHelperSuite's Load Video, each running its pack's own JavaScript inside an aiNodes node.</em>
+</p>
+
+How it works:
+
+- aiNodes starts ComfyUI's own `PromptServer` on **127.0.0.1** (an ephemeral
+  port, never a public interface; the prompt worker is never started, so
+  nothing queued through its API runs). That gives the packs a real origin, and
+  their files are served from their usual `/extensions/<pack>/` paths.
+- Instead of ComfyUI's full editor, the panel serves a small stand-in for the
+  frontend surface extensions actually use - `app.registerExtension`, `api`,
+  `ComfyWidgets`, the litegraph globals, `window.comfyAPI` - from
+  `ainodes_frontend/web_host/`.
+- It replays ComfyUI's node lifecycle in the same order ComfyUI does:
+  `init`, `beforeRegisterNodeDef`, declared widgets, `onNodeCreated`,
+  `nodeCreated`, `setup`, then restoring saved values and `onConfigure`.
+- DOM widgets appear as themselves; widgets that paint themselves with
+  litegraph's `draw()`/`mouse()` get their own canvas.
+- Values flow both ways. When a pack's JS writes one of the node's declared
+  inputs (the spline editor stores its curve in `coordinates`), the change is
+  mirrored into aiNodes' native widget, so it is visible, saved with the graph,
+  and passed to the node function. Values that only exist in JS are passed
+  through when the function accepts them.
+
+Open the panel with the **JS widgets** button on the node, or `⇱` to put it in
+its own window. `--js-widgets detached` makes that the default, and
+`--no-comfy-web` turns the whole thing off. Chromium views are not cheap, so
+panels are created only when expanded, destroyed when collapsed, and capped at
+twelve at once.
+
+**Coverage, measured, not estimated.** On the ComfyUI 0.44.2 install this was built
+against, 350 node classes trace back to a pack with a web extension. Every one
+of them was opened in the panel: the host started on all 350, and **36 got JS
+widgets**, 18 of them DOM widgets. Most pack nodes simply add none from
+JavaScript - 217 of KJNodes' 235 are plain Python nodes.
+
+| pack | nodes | with JS widgets | DOM widgets |
+| --- | ---: | ---: | ---: |
+| comfyui-kjnodes | 235 | 18 | 5 |
+| comfyui-videohelpersuite | 40 | 12 | 10 |
+| comfyui-webstudio | 26 | 0 | 0 |
+| rgthree-comfy | 24 | 4 | 2 |
+| ComfyUI-Chibi-Nodes | 19 | 1 | 0 |
+| comfyui-llm-session | 5 | 0 | 0 |
+| comfyui-model-map | 1 | 1 | 1 |
+
+That is not the same as "36 out of a known total": nothing tells aiNodes which
+nodes *should* have JS widgets, so a node whose extension fails quietly looks
+the same as one with none. The rgthree numbers in particular are low for the
+reason below.
+
+What does not work, and why:
+
+- **Canvas-editor extensions.** Hooks that patch ComfyUI's graph editor itself
+  - context menus, node swapping, link rerouting - have nothing to attach to in
+  a one-node panel. They fail their `setup` and are listed in the panel's notes;
+  they never affected a node's own widgets.
+- **Packs that replace the node class wholesale.** rgthree swaps in its own
+  constructor through an override registry inside its codebase; aiNodes
+  instantiates classes registered with `LiteGraph.registerNodeType`, but that
+  registry is not reached, so nodes like *Seed (rgthree)* or *Power Lora
+  Loader* get no JS widgets.
+- **Anything needing the full editor or the server's execution events** - live
+  previews pushed over the websocket while a prompt runs, for instance. aiNodes
+  executes nodes in-process, so there is no prompt to report on.
+
+The static scan from the previous round (`--report-js-widgets`) is still there,
+and is what nodes fall back to when PyQt6-WebEngine is missing or the web host
+is disabled: plain value fields for the widgets it can attribute.
 
 ComfyUI custom nodes often need third-party packages. Install them into the same
 environment the way the console tells you to, or run
@@ -180,6 +254,52 @@ Pick a device with `--device` or `$AINODES_DEVICE`; `--cpu` is shorthand.
 > 2.14. The ROCm, XPU and MPS paths are written to the same API but **have not
 > been run on that hardware** - reports welcome.
 
+<a name="-cache-and-low-vram"></a>
+## 💾 Cache and low VRAM
+
+**The cache.** ComfyUI is fast on a second run because it does not re-run a
+node whose inputs have not changed - which is also why a checkpoint loader does
+not re-read gigabytes from disk. aiNodes now does the same:
+`comfy_fns/comfy_cache.py` keys every adapted node exactly the way ComfyUI's
+`CacheKeySetInputSignature` does - class, `IS_CHANGED` / `fingerprint_inputs`,
+literal inputs, and the ordered signatures of its ancestors - and serves
+unchanged nodes from cache. A hit returns the *same* output objects, so a
+loaded model stays the same `ModelPatcher` and `comfy.model_management` goes on
+keeping it resident or evicting it under pressure, as it would inside ComfyUI.
+`NOT_IDEMPOTENT` nodes and nodes with a `UNIQUE_ID` input never share an entry.
+
+After every run, entries no open graph still uses are dropped, unreferenced
+models are released and the allocator cache is emptied - ComfyUI's
+between-prompts cleanup, applied across *all* open graph windows rather than
+only the one that ran. `--cache-lru N` bounds the cache instead, like
+ComfyUI's flag of the same name.
+
+**Running out of memory.** `comfy_fns/comfy_memory.py` gives every adapted
+node ComfyUI's fallbacks, cheapest first, when it hits an out-of-memory error:
+
+1. ask `model_management.free_memory()` for room, the way ComfyUI does before a
+   big allocation, and retry;
+2. release unreferenced models, empty the allocator cache, retry;
+3. use a cheaper equivalent node where one exists - `VAEDecode` becomes
+   `VAEDecodeTiled`, as ComfyUI itself does;
+4. split the batch and concatenate the results, halving until it fits - only
+   for nodes whose outputs are per-item (images, latents, masks), never for one
+   that returns a model or a conditioning;
+5. step ComfyUI's VRAM state down (high → normal → low → none) and retry;
+6. stop, and say what was tried and how much memory was free.
+
+A non-memory error is never caught by any of this. ROCm and XPU builds that
+report OOM as a plain `RuntimeError` are recognised by message.
+
+`--vram low|medium|high` sets ComfyUI's VRAM state from the start.
+
+**CPU mode** (`--cpu` / `--device cpu`) now keeps aiNodes entirely off the GPU.
+That needed one extra step: ComfyUI's own `--cpu` flag is not enough, because
+importing `comfy.sd` pulls in `comfy.ldm.genmo.vae.model`, which creates a CUDA
+context at import time regardless. In CPU mode aiNodes hides the devices from
+torch (and turns off Chromium's GPU process for the JS panels) before torch is
+first imported, so no context is created at all.
+
 <a name="-headless"></a>
 ## 🤖 Headless
 
@@ -210,7 +330,25 @@ python tests/smoke_test.py
 ```
 
 <a name="-what-changed-in-this-round"></a>
-## 🛠 What changed in this round
+## 🛠 What changed
+
+### November 2026: JS widgets, the ComfyUI cache, low VRAM
+
+- **ComfyUI JavaScript widgets run on the node**, in an embedded browser
+  panel, with values mirrored both ways (see
+  [JavaScript widgets](#javascript-widgets)).
+- **ComfyUI-compatible output cache**, so unchanged nodes - loaders above all -
+  are not re-run, and cached models stay under `comfy.model_management`.
+- **OOM fallbacks** borrowed from ComfyUI: free memory, tiled VAE, batch
+  splitting, a lower VRAM state - in that order.
+- **CPU mode really stays off the GPU**, working around a CUDA context that
+  ComfyUI creates at import time.
+- The old `"loader" in title` rule for which nodes re-run is gone; the cache
+  decides.
+- `tests/test_cache_memory.py`: 22 CPU-only tests for the cache keys (checked
+  against ComfyUI's own `to_hashable`) and the fallback ladder.
+
+### November 2026: modernisation
 
 **It runs again on current everything.** Python 3.11–3.14, current torch, current
 PyQt6/Qt 6. The pins that forced `torch==2.1.1+cu121`, `xformers==0.0.23`, a

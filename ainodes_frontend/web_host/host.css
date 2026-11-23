@@ -1,0 +1,106 @@
+/* Palette variables are set from the aiNodes theme via ?palette=, so the
+   panel matches the node it is embedded in. The fallbacks are the dark
+   theme's values. */
+:root {
+  --field: #1a1b1e;
+  --field_text: #f2f2f4;
+  --field_border: #4e525a;
+  --node_title_text: #f5f5f7;
+  --accent: #ff8c00;
+  --accent_text: #1a1a1a;
+  --surface_alt: #323438;
+  --border: #44474d;
+  --text_dim: #a0a3a8;
+  --panel_bg: #212428;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--panel_bg);
+  color: var(--node_title_text);
+  font: 11px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+body { padding: 6px 8px 8px; }
+
+#status {
+  font-size: 10px;
+  padding: 2px 0 6px;
+  color: var(--text_dim);
+}
+#status.ok { color: var(--accent); }
+#status.bad { color: #ff6b6b; }
+#status.dim { color: var(--text_dim); }
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.row.stacked { flex-direction: column; align-items: stretch; }
+.row > label {
+  flex: 0 0 38%;
+  color: var(--node_title_text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.row.stacked > label { flex: none; margin-bottom: 4px; }
+
+input, select, textarea, button {
+  flex: 1 1 auto;
+  min-width: 0;
+  font: inherit;
+  color: var(--field_text);
+  background: var(--field);
+  border: 1px solid var(--field_border);
+  border-radius: 3px;
+  padding: 3px 5px;
+}
+input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); }
+input[type="checkbox"] { flex: 0 0 14px; width: 14px; height: 14px; accent-color: var(--accent); }
+input[type="range"] { padding: 0; accent-color: var(--accent); }
+input[type="file"] { border: none; background: none; padding: 0; }
+textarea { min-height: 64px; resize: vertical; }
+
+button {
+  background: var(--surface_alt);
+  border-color: var(--border);
+  cursor: pointer;
+}
+button:hover { background: var(--accent); color: var(--accent_text); }
+
+.upload { display: flex; gap: 6px; align-items: center; flex: 1 1 auto; }
+.upload span { color: var(--text_dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* A DOM widget brings its own markup; give it room and let it size itself. */
+.dom-widget { width: 100%; }
+.dom-widget > * { max-width: 100%; }
+.dom-widget canvas { max-width: 100%; height: auto; }
+
+/* litegraph widgets that paint themselves get a canvas each */
+canvas.drawn-widget {
+  display: block;
+  width: 100%;
+  border-radius: 3px;
+  cursor: pointer;
+  touch-action: none;
+}
+
+#notes { margin-top: 8px; }
+.note {
+  font-size: 10px;
+  color: var(--text_dim);
+  border-left: 2px solid var(--border);
+  padding: 2px 0 2px 6px;
+  margin-top: 3px;
+  word-break: break-word;
+}
+
+::-webkit-scrollbar { width: 9px; height: 9px; }
+::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
+::-webkit-scrollbar-track { background: transparent; }

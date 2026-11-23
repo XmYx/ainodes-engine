@@ -6,6 +6,11 @@ from qtpy import QtCore
 from ainodes_frontend.base import AiNode
 from ainodes_frontend import singleton as gs
 
+#: Called as hook(runner) after any graph run finishes, in every window.
+#: The ComfyUI integration registers its cache/model cleanup here.
+GLOBAL_FINISHED_HOOKS = []
+
+
 class NodeWorker(QRunnable):
     def __init__(self, node):
         super().__init__()
@@ -157,6 +162,11 @@ class NodeRunner:
                       "another node that has not produced a value")
 
     def _notify_finished(self):
+        for hook in list(GLOBAL_FINISHED_HOOKS):
+            try:
+                hook(self)
+            except Exception as exc:
+                print("node runner hook failed:", exc)
         for callback in list(self.finished_callbacks):
             try:
                 callback(self)
